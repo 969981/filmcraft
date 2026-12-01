@@ -109,6 +109,7 @@ real_name = "Alexander Alber"
 
 [people.dylanmtaylor]
 sync_github_name = true
+
 [people.helenkwok]
 real_name = "Helen Kwok"
 
@@ -121,3 +122,7 @@ display_name = "Terra854"
 
 [people.gmrmad1]
 real_name = "Madhav Agarwal"
+
+[people.JonRC]
+real_name = "Jonathan Cardoso"
+display_name = "Jonathan Cardoso"
