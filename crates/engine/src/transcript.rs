@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use filmcraft_edit as edit;
 use filmcraft_edit::transcript::{self as tx, CaptionRules, SeqWord};
-use filmcraft_project::{CaptionFormat, CaptionTrack, ClipId, ItemId, ItemKind, Project, TrackId, Transcript};
+use filmcraft_project::{CaptionFormat, CaptionTrack, ClipId, ItemId, ItemKind, MediaRef, Project, TrackId, Transcript};
 use filmcraft_speech::{Options, SpeechError, Transcriber};
 use filmcraft_time::{TICKS_PER_SECOND, Tick, TimeRange};
 
@@ -108,20 +108,88 @@ fn targets(s: &Session, p: &Value) -> Vec<ItemId> {
     out
 }
 
-/// Mono 16 kHz audio of a media item (None: no audio).
-fn item_audio(s: &Session, item: ItemId) -> Option<Vec<f32>> {
-    let dur = match &s.project.item(item)?.kind {
-        ItemKind::Media(m) => m.duration(),
-        _ => return None,
-    };
-    let src = s.source(item)?;
-    if !src.info().has_audio() {
+/// The longest media item `transcript.generate` reads: 6 hours of mono 16 kHz audio is about 1.4 GB.
+const MAX_TRANSCRIBE_SECONDS: i64 = 6 * 3600;
+/// How much audio is decoded at a time. The whole of a long recording in one read is over the
+/// media layer's per-buffer limit (`MAX_AUDIO_BUFFER_BYTES`: a 70-minute stereo file at 16 kHz
+/// already is), so it is read in pieces and downmixed as it goes.
+const AUDIO_CHUNK_SECONDS: i64 = 300;
+const MAX_AUDIO_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
+
+fn audio_chunk_frames(rate: i64, channels: u32) -> Option<i64> {
+    let bytes_per_frame = u64::from(channels.max(1)).saturating_mul(std::mem::size_of::<f32>() as u64);
+    let max_frames = MAX_AUDIO_CHUNK_BYTES / bytes_per_frame.max(1);
+    if max_frames == 0 {
         return None;
     }
+    let max_frames = i64::try_from(max_frames).unwrap_or(i64::MAX).max(1);
+    Some(AUDIO_CHUNK_SECONDS.saturating_mul(rate).min(max_frames).max(1))
+}
+
+/// Mono 16 kHz audio of a media item: `Ok(None)` when it has no audio, `Err` when its audio
+/// cannot be read (a decoding error, or longer than [`MAX_TRANSCRIBE_SECONDS`]).
+fn item_audio(s: &Session, item: ItemId) -> std::result::Result<Option<Vec<f32>>, String> {
+    let Some(project_item) = s.project.item(item) else { return Ok(None) };
+    let dur = match &project_item.kind {
+        ItemKind::Media(m) => m.duration(),
+        _ => return Ok(None),
+    };
+    if project_item.as_media().is_some_and(|media| media.offline) {
+        return Err(format!("{}: media is offline", project_item.name));
+    }
+    let name = &project_item.name;
+    // The pending flag is thread-local and may have been left by another media request.
+    let _ = filmcraft_media::pending::take();
+    let Some(mut src) = s.source(item) else {
+        if filmcraft_media::pending::take() {
+            return Err(format!("{name}: media is still loading"));
+        }
+        return Ok(None);
+    };
+    if filmcraft_media::pending::take() {
+        return Err(format!("{name}: media is still loading"));
+    }
+    if let Some(offline) = s.media.offline_status(item) {
+        if offline.reason != filmcraft_render::offline::OfflineReason::Unreadable {
+            return Err(format!("{name}: media is offline: {}", offline.error));
+        }
+        // Unreadable is also recorded when a readable file's video decoder fails. Re-open the
+        // original to distinguish that wrapper (which forwards audio) from a silent SlateSource.
+        let Some(MediaRef::File { path }) = project_item.as_media().map(|media| &media.media) else {
+            return Err(format!("{name}: media is offline: {}", offline.error));
+        };
+        let path = s.media.follow(path).map_err(|e| format!("{name}: media is offline: {e}"))?;
+        let _ = filmcraft_media::pending::take();
+        let reopened = s.media.open_file(&path, &*s.services);
+        if filmcraft_media::pending::take() {
+            return Err(format!("{name}: media is still loading"));
+        }
+        src = reopened.map_err(|e| format!("{name}: cannot read its audio source: {e}"))?;
+    }
+    if !src.info().has_audio() {
+        return Ok(None);
+    }
     let sr = filmcraft_speech::SAMPLE_RATE;
-    let len = dur.to_units_floor(sr as i64).max(0) as usize;
-    let buf = src.audio(0, len, sr).ok()?;
-    Some(filmcraft_speech::downmix(&buf.channels))
+    let rate = i64::from(sr);
+    let len = dur.to_units_floor(rate).max(0);
+    if len > MAX_TRANSCRIBE_SECONDS.saturating_mul(rate) {
+        return Err(format!("{name}: longer than {} hours, too long to transcribe in one go", MAX_TRANSCRIBE_SECONDS / 3600));
+    }
+    let channels = src.info().audio().map_or(1, |audio| audio.channels);
+    let chunk = audio_chunk_frames(rate, channels).ok_or_else(|| format!("{name}: invalid audio channel count ({channels})"))?;
+    let mut out: Vec<f32> = Vec::new();
+    out.try_reserve_exact(usize::try_from(len).unwrap_or(0)).map_err(|e| format!("{name}: not enough memory for its audio ({e})"))?;
+    let mut start = 0i64;
+    while start < len {
+        let frames = usize::try_from(chunk.min(len - start)).unwrap_or(0);
+        if frames == 0 {
+            break;
+        }
+        let buf = src.audio(start, frames, sr).map_err(|e| format!("{name}: cannot read its audio: {e}"))?;
+        out.extend(filmcraft_speech::downmix(&buf.channels));
+        start = start.saturating_add(chunk);
+    }
+    Ok(Some(out))
 }
 
 fn speech_err(e: SpeechError) -> EngineError {
@@ -164,16 +232,30 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut done: Vec<(ItemId, Transcript)> = Vec::new();
     let mut skipped = Vec::new();
+    let mut unreadable: Vec<String> = Vec::new();
     for item in items {
-        let Some(audio) = item_audio(s, item) else {
-            skipped.push(item.0);
-            continue;
+        let audio = match item_audio(s, item) {
+            Ok(Some(audio)) => audio,
+            Ok(None) => {
+                skipped.push(item.0);
+                continue;
+            }
+            Err(e) => {
+                log::warn!("transcript.generate: {e}");
+                skipped.push(item.0);
+                unreadable.push(e);
+                continue;
+            }
         };
         let mut tr = t.transcribe(&audio, &opts, &mut |_, _| true).map_err(speech_err)?;
         tr.normalize();
         done.push((item, tr));
     }
     if done.is_empty() {
+        // say why a clip with audio could not be read, not that there was no audio
+        if let Some(e) = unreadable.first() {
+            return Err(EngineError::Other(e.clone()));
+        }
         return Err(EngineError::Other("none of the clips has audio to transcribe".into()));
     }
     let report: Vec<Value> = done
@@ -186,7 +268,7 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(())
     })?;
-    Ok(json!({"items": report, "skipped": skipped}))
+    Ok(json!({"items": report, "skipped": skipped, "errors": unreadable}))
 }
 
 /// Enabled audio placements, including media inside nested sequences, without recursive walks.
@@ -520,4 +602,21 @@ pub fn commands() -> Vec<CommandSpec> {
             true,
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_AUDIO_CHUNK_BYTES, audio_chunk_frames};
+
+    #[test]
+    fn audio_chunks_fit_the_buffer_budget_for_wide_sources() {
+        for channels in [0, 32, filmcraft_media::MAX_AUDIO_CHANNELS] {
+            let frames = audio_chunk_frames(16_000, channels).unwrap();
+            let bytes_per_frame = u64::from(channels.max(1)) * std::mem::size_of::<f32>() as u64;
+            let bytes = u64::try_from(frames).unwrap().saturating_mul(bytes_per_frame);
+            assert!(frames > 0, "channels={channels}");
+            assert!(bytes <= MAX_AUDIO_CHUNK_BYTES, "channels={channels}, bytes={bytes}");
+        }
+        assert!(audio_chunk_frames(16_000, u32::MAX).is_none(), "unrepresentable channel counts are refused safely");
+    }
 }
