@@ -4,6 +4,23 @@ use filmcraft_geom::{Affine, Vec2};
 use filmcraft_render::Blend;
 use filmcraft_render::plan::execute_cpu;
 
+/// The largest per-channel difference of two pixel buffers: infinite when their lengths differ or
+/// any difference is not finite (`f32::max` would skip a NaN), so a tolerance check fails on it.
+fn max_px_diff(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() {
+        return f32::INFINITY;
+    }
+    let mut max = 0.0f32;
+    for (x, y) in a.iter().zip(b) {
+        let d = (x - y).abs();
+        if !d.is_finite() {
+            return f32::INFINITY;
+        }
+        max = max.max(d);
+    }
+    max
+}
+
 #[test]
 fn yuv_code_range_uniforms() {
     let mut mismatches = Vec::new();
@@ -941,4 +958,170 @@ fn output_readback_retires_after_failed_wait_and_recovers() {
     prime_buf(&mut compositor);
     assert!(compositor.map_output_with_wait((u32::MAX, u32::MAX, 256), wait_mapped).is_none());
     assert_recovers(&mut compositor);
+}
+
+/// The WGSL shaders parse and validate (via `wgpu::naga`) without a device, so a typo in a
+/// shader cannot slip through a test run that has no GPU adapter.
+#[test]
+fn transition_and_fx_wgsl_parse_and_validate() {
+    for (name, src) in [("transition.wgsl", include_str!("transition.wgsl")), ("fx.wgsl", include_str!("fx.wgsl"))] {
+        let module = match wgpu::naga::front::wgsl::parse_str(src) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("{name}: parse error: {e:?}");
+                panic!("{name} does not parse");
+            }
+        };
+        let mut validator = wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all());
+        if let Err(e) = validator.validate(&module) {
+            eprintln!("{name}: validation error: {e:?}");
+            panic!("{name} does not validate");
+        }
+    }
+}
+
+/// A 192x108 test pattern in linear premultiplied RGBA f32, snapped to the half-float grid the
+/// GPU compositor's accumulator uses, so the source draw is lossless and the CPU reference runs
+/// the exact same pixels: a diagonal sweep with an opaque (fully premultiplied-1 alpha) base.
+/// `flip` mirrors the sweep for the two sides of the same frame.
+fn blur_dissolve_pattern(w: u32, h: u32, flip: bool) -> Vec<f32> {
+    let half = |v: f32| f16_to_f32(f32_to_f16(v));
+    let mut px = vec![0.0f32; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let u = y as f32 / h as f32;
+            let s = x as f32 / w as f32;
+            let p = if flip { 1.0 - u } else { u };
+            let i = ((y * w + x) * 4) as usize;
+            px[i] = half(0.5 + 0.5 * (s * std::f32::consts::TAU).sin());
+            px[i + 1] = half(p * 0.9);
+            px[i + 2] = half(1.0 - p * 0.9);
+            px[i + 3] = 1.0;
+        }
+    }
+    px
+}
+
+fn blur_dissolve_gpu_plan(w: u32, h: u32, px_a: &[f32], px_b: &[f32], progress: f32) -> FramePlan {
+    let side = |px: &[f32]| PlanLayer::new(Arc::new(VideoFrame::rgba_f32(w, h, px.to_vec())), Affine::IDENTITY, 1.0, Blend::Normal);
+    FramePlan::Composite {
+        width: w as usize,
+        height: h as usize,
+        steps: vec![PlanStep::Transition {
+            inputs: [vec![side(px_a)], vec![side(px_b)]],
+            // the default 40 px blur (sigma 20) — the full-strength Blur Dissolve
+            effect: filmcraft_project::find_effect("blur_dissolve").unwrap().instance(),
+            progress,
+            scale: 1.0,
+        }],
+    }
+}
+
+/// Blur Dissolve (blur 40, sigma 20) on the GPU: each side's blur must match the CPU's blurs
+/// (the same box radii, the same box passes, the same skip below 0.3), to 1e-4 — and the full
+/// composite must agree with the CPU reference plan.
+#[test]
+fn blur_dissolve_blur_40_matches_cpu() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    if c.fx.is_none() {
+        // no effect stage (e.g. a software device without compute): a Blur Dissolve with a real
+        // blur cannot run on the GPU here, so the parity check is impossible
+        eprintln!("no GPU effect stage; skipping");
+        return;
+    }
+    let (w, h) = (192u32, 108u32);
+    let px_a = blur_dissolve_pattern(w, h, false);
+    let px_b = blur_dissolve_pattern(w, h, true);
+    for progress in [0.1, 0.5, 0.9] {
+        // The blur the CPU applies (per side, with the lerp gates), the radii the effect
+        // stage runs, and the lerp k that follows them.
+        let effect = filmcraft_project::find_effect("blur_dissolve").unwrap().instance();
+        let (sa, sb, k) = super::transition::blur_dissolve_sides(&effect, progress, 1.0);
+        let gate_a = k < 1.0;
+        let gate_b = k > 0.0;
+        let sides: Vec<(&[f32], f32, bool)> = vec![(&px_a, sa, gate_a), (&px_b, sb, gate_b)];
+        for (side_px, sigma, gate) in sides {
+            // CPU reference: the gaussian the CPU's `blurred` runs (nothing below 0.3).
+            let mut cpu = filmcraft_render::Image::new(w as usize, h as usize);
+            cpu.px.copy_from_slice(side_px);
+            if gate && sigma.is_finite() && sigma > 0.3 {
+                filmcraft_render::effects::gaussian(&mut cpu, sigma, sigma, true);
+            }
+            // GPU: the same box passes through the effect stage, via `effect_image`.
+            let ops = if gate && sigma.is_finite() && sigma > 0.3 {
+                vec![filmcraft_render::gpufx::FxOp::Gaussian {
+                    rx: super::transition::gaussian_radii(w, sigma),
+                    ry: super::transition::gaussian_radii(h, sigma),
+                    repeat: true,
+                }]
+            } else {
+                Vec::new()
+            };
+            let fx = filmcraft_render::plan::LayerFx { size: (w, h), decimation: 1, turns: 0, ops };
+            let frame = VideoFrame::rgba_f32(w, h, side_px.to_vec());
+            let (gw, gh, gpu) = c.effect_image(&frame, &fx).expect("blur effect image");
+            assert_eq!((gw, gh), (w, h));
+            assert_eq!(gpu.len(), cpu.px.len());
+            let max = max_px_diff(&gpu, &cpu.px);
+            eprintln!("progress {progress} side sigma {sigma:.3}: blur max abs diff {max:.2e}");
+            assert!(max <= 1e-4, "progress {progress}: side blur differs by {max}");
+        }
+
+        // Full plan: blur both sides, lerp by k — against the CPU's real transition path.
+        let plan = blur_dissolve_gpu_plan(w, h, &px_a, &px_b, progress);
+        let cpu = execute_cpu(&plan);
+        let gpu_before = c.gpu_transitions;
+        let cpu_before = c.cpu_transitions;
+        c.composite(&plan);
+        assert_eq!(c.gpu_transitions, gpu_before + 1, "progress {progress}: blur_dissolve stayed on the GPU");
+        assert_eq!(c.cpu_transitions, cpu_before, "progress {progress}: nothing fell back to the CPU");
+        let (gw, gh, gpu) = c.read_accumulator().expect("readback");
+        assert_eq!((gw, gh), (w, h));
+        assert_eq!(gpu.len(), cpu.px.len());
+        let max = max_px_diff(&gpu, &cpu.px);
+        eprintln!("progress {progress}: full composite max abs diff {max:.2e}");
+        // The accumulator stores Rgba16Float (half-float), so its quantization floor is ~4.9e-4;
+        // this band still catches a wrong radius, sigma, side mixup or lerp k.
+        assert!(max <= 4.9e-4 * 2.0, "progress {progress}: composite differs by {max}");
+    }
+}
+
+/// A Glow step handed to `composite` directly (not through `plan_frame`) is checked like the
+/// planner checks it: radius 1.5 is drawn on the GPU, radius 6 (wider than the one-pass shader
+/// reproduces) goes to the CPU and still gives the CPU's picture.
+#[test]
+fn a_composite_glow_step_keeps_the_planner_radius_check() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (96u32, 54u32);
+    let px_a = blur_dissolve_pattern(w, h, false);
+    let px_b = blur_dissolve_pattern(w, h, true);
+    let side = |px: &[f32]| PlanLayer::new(Arc::new(VideoFrame::rgba_f32(w, h, px.to_vec())), Affine::IDENTITY, 1.0, Blend::Normal);
+    for (radius, on_gpu) in [(1.5, true), (6.0, false)] {
+        let mut effect = filmcraft_project::find_effect("glow").unwrap().instance();
+        effect.params.get_mut("radius").unwrap().value = filmcraft_project::ParamValue::Float(radius);
+        let plan = FramePlan::Composite {
+            width: w as usize,
+            height: h as usize,
+            steps: vec![PlanStep::Transition { inputs: [vec![side(&px_a)], vec![side(&px_b)]], effect, progress: 0.5, scale: 1.0 }],
+        };
+        let (gpu_before, cpu_before) = (c.gpu_transitions, c.cpu_transitions);
+        c.composite(&plan);
+        if on_gpu {
+            assert_eq!(c.gpu_transitions, gpu_before + 1, "radius {radius}: drawn on the GPU");
+            assert_eq!(c.cpu_transitions, cpu_before, "radius {radius}: nothing fell back");
+        } else {
+            assert_eq!(c.cpu_transitions, cpu_before + 1, "radius {radius}: sent to the CPU");
+            let (_, _, gpu) = c.read_accumulator().expect("readback");
+            let max = max_px_diff(&gpu, &execute_cpu(&plan).px);
+            assert!(max <= 4.9e-4 * 2.0, "radius {radius}: the CPU fallback differs by {max}");
+        }
+    }
 }
