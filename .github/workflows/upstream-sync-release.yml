@@ -57,8 +57,8 @@ jobs:
           # On later runs also mirror newly published releases since the first successful mirror.
           mirrored = [r for r in local.values() if f'<!-- upstream-mirror:{source}:' in (r.get('body') or '') and not r['draft']]
           if mirrored:
-              since = min(r['created_at'] for r in mirrored)
-              selected += [r for r in upstream if (r['published_at'] or r['created_at']) >= since]
+              since = min(r['published_at'] or r['created_at'] for r in mirrored)
+              selected += [r for r in upstream if (r['published_at'] or r['created_at']) >= since or r['tag_name'] in local]
           selected = list({r['id']: r for r in selected}.values())
           selected.sort(key=lambda r: r['published_at'] or r['created_at'])
           official_commits = set()
@@ -86,7 +86,7 @@ jobs:
               if old and prefix not in (old.get('body') or ''):
                   print(f'Skipping independently managed release: {tag}')
                   continue
-              if old and not old['draft'] and marker in (old.get('body') or ''):
+              if old and not old['draft'] and marker in (old.get('body') or '') and sorted((a['name'], a['size']) for a in old['assets']) == sorted((a['name'], a['size']) for a in release['assets']):
                   print(f'Unchanged release: {tag}')
                   continue
               with tempfile.TemporaryDirectory() as temp:
